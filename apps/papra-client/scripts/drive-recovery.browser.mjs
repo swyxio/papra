@@ -79,6 +79,8 @@ try {
   const completionStatuses = [];
   const statusResponses = [];
   const transferEvents = [];
+  const checking = Promise.withResolvers();
+  const sending = Promise.withResolvers();
   const folderPuts = [];
   const folderStarts = [];
   let folderPartCompleted = false;
@@ -110,6 +112,7 @@ try {
     if (url.origin !== origin) return route.abort();
     if (path === '/test-storage/redrop/2') {
       folderPuts.push(request.postData());
+      await sending.promise;
       return route.fulfill({ body: '' });
     }
     if (path.includes('/uploads/upload_redrop_')) {
@@ -240,6 +243,7 @@ try {
         const input = request.postDataJSON();
         if (input.folderId === 'fld_redrop') {
           folderStarts.push(input);
+          await checking.promise;
           assert.equal(input.resumeExisting, true);
           const partial = input.fileName === 'partial.txt';
           const id = partial ? 'partial' : 'complete';
@@ -811,6 +815,24 @@ try {
 
   folders = [...folders, makeFolder('fld_redrop', 'fld_parent', 'Folder retry fixture')];
   const redrop = await context.newPage();
+  await redrop.addInitScript(() => {
+    window.locks = { requested: 0, released: 0 };
+    Object.defineProperty(navigator, 'wakeLock', {
+      value: {
+        async request(type) {
+          if (type !== 'screen') throw new Error('Expected a screen lock');
+          window.locks.requested++;
+          if (window.locks.requested > 1) throw new Error('Power saving mode');
+          const sentinel = new EventTarget();
+          sentinel.release = async () => {
+            window.locks.released++;
+            sentinel.dispatchEvent(new Event('release'));
+          };
+          return sentinel;
+        },
+      },
+    });
+  });
   await redrop.goto(origin + documentsPath);
   await expect(redrop.getByRole('button', { name: 'New / Import' })).toBeVisible();
   const dropFolder = async () =>
@@ -851,6 +873,25 @@ try {
       document.dispatchEvent(event);
     });
   await dropFolder();
+  const group = redrop
+    .getByRole('button', { name: /Folder retry fixture/ })
+    .filter({ has: redrop.locator('progress') });
+  await expect(group).toContainText('Checking existing files (2)');
+  await expect(redrop.getByText(/Keeping the screen awake/)).toBeVisible();
+  await group.click();
+  checking.resolve();
+  await expect(group).toContainText('Resuming 1 · 1 already uploaded');
+  await expect(redrop.getByText('Resuming upload', { exact: true })).toBeVisible();
+  await expect(redrop.getByText('Already uploaded', { exact: true })).toBeVisible();
+  await redrop.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await expect(redrop.getByText(/Keep this tab visible/)).toBeVisible();
+  assert.deepEqual(await redrop.evaluate(() => window.locks), { requested: 2, released: 1 });
+  sending.resolve();
   await expect(
     redrop.getByRole('heading', { name: '1 uploaded · 1 already uploaded' }),
   ).toBeVisible();
@@ -858,6 +899,7 @@ try {
   await expect(
     redrop.getByRole('heading', { name: '1 uploaded · 3 already uploaded' }),
   ).toBeVisible();
+  await expect(redrop.getByText(/Keep this tab visible/)).toHaveCount(0);
   assert.deepEqual(folderPuts, ['def']);
   assert.deepEqual(folderStarts.map((entry) => entry.fileName).sort(), [
     'complete.txt',

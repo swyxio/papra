@@ -17,6 +17,8 @@ import { useQuery, useQueryClient } from '@tanstack/solid-query';
 import pLimit from 'p-limit';
 import {
   createContext,
+  createEffect,
+  createMemo,
   createSignal,
   Index,
   Match,
@@ -51,6 +53,7 @@ import {
 import { isPendingFolderId } from '@/modules/drive-collaboration/drive-folders.models';
 import { invalidateOrganizationDocumentsQuery } from '../documents.composables';
 import { uploadDocument } from '../documents.services';
+import { keepUploadScreenAwake } from '../upload-wake-lock.services';
 import { createUploadCompleter } from '../upload-completion.services';
 import {
   fetchDocumentsProcessing,
@@ -128,6 +131,40 @@ type Task = {
     }
 );
 
+const resumeHint =
+  'Drop the same folder in its original location to resume unfinished files and skip completed ones. For a single file, select it again in its destination folder.';
+
+function uploadPhase(task: Task) {
+  if (task.status === 'success') return task.alreadyUploaded ? 'skipped' : 'uploaded';
+  if (task.status !== 'uploading') return task.status;
+  if (task.group && !task.progress) return 'checking';
+  return task.progress?.resumedParts ? 'resuming' : 'uploading';
+}
+
+function uploadSummary(tasks: Task[]) {
+  const count = {
+    checking: 0,
+    resuming: 0,
+    uploading: 0,
+    pending: 0,
+    uploaded: 0,
+    skipped: 0,
+    error: 0,
+  };
+  for (const task of tasks) count[uploadPhase(task)]++;
+  return [
+    count.checking && `Checking existing files (${count.checking})`,
+    count.resuming && `Resuming ${count.resuming}`,
+    count.uploading && `${count.uploading} uploading`,
+    count.pending && `${count.pending} queued`,
+    count.uploaded && `${count.uploaded} uploaded`,
+    count.skipped && `${count.skipped} already uploaded`,
+    count.error && `${count.error} failed`,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
 export const DocumentUploadProvider: ParentComponent<{ organizationId: string }> = (props) => {
   const [searchParams] = useSearchParams();
   const client = useQueryClient();
@@ -140,6 +177,13 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
 
   const [getState, setState] = createSignal<'open' | 'closed' | 'collapsed'>('closed');
   const [getTasks, setTasks] = createSignal<Task[]>([]);
+  const active = createMemo(() =>
+    getTasks().some((task) => task.status === 'pending' || task.status === 'uploading'),
+  );
+  const [screenAwake, setScreenAwake] = createSignal(false);
+  createEffect(() => {
+    if (active()) onCleanup(keepUploadScreenAwake(setScreenAwake));
+  });
   const uploadLimit = createUploadScheduler();
   let folderDropCount = 0;
   const [expandedFolders, setExpandedFolders] = createSignal<string[]>([]);
@@ -166,6 +210,7 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
           ? {
               ...task,
               ...args,
+              ...(args.status === 'uploading' ? { progress: undefined } : {}),
               ...(args.status === 'pending'
                 ? { progress: undefined, retryCount: (task.retryCount ?? 0) + 1 }
                 : {}),
@@ -498,6 +543,7 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
     getTasks().filter(
       (task) =>
         task.status === 'success' &&
+        !task.alreadyUploaded &&
         !task.processingError &&
         (!task.processing || processingActive(task.processing)),
     );
@@ -528,8 +574,6 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
     },
   }));
 
-  const skippedCount = () =>
-    getTasks().filter((task) => task.status === 'success' && task.alreadyUploaded).length;
   const getTitle = () => {
     if (getTasks().length === 0) {
       return visibleInterrupted()?.length ? 'Upload recovery' : t('import-documents.title.none');
@@ -544,8 +588,8 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
     }
 
     if (successCount === totalCount) {
-      const skipped = skippedCount();
-      if (skipped) return `${successCount - skipped} uploaded · ${skipped} already uploaded`;
+      if (getTasks().some((task) => uploadPhase(task) === 'skipped'))
+        return uploadSummary(getTasks());
       return t('import-documents.title.success', { count: successCount });
     }
 
@@ -690,7 +734,13 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
               <div class="break-words">{task().fileName || task().file.name}</div>
               <p class="text-xs text-muted-foreground break-words">{task().destination}</p>
               <p class="text-xs text-muted-foreground">
-                {task().status === 'pending' ? 'Queued · waiting for an upload slot' : 'Uploading'}
+                {task().status === 'pending'
+                  ? 'Queued · waiting for an upload slot'
+                  : uploadPhase(task()) === 'checking'
+                    ? 'Checking existing files…'
+                    : uploadPhase(task()) === 'resuming'
+                      ? 'Resuming upload'
+                      : 'Uploading'}
               </p>
               <UploadShareLink task={task} />
               <Show when={task().progress}>
@@ -763,15 +813,7 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
                 <p class="text-xs text-muted-foreground break-words">{destination()}</p>
               )}
             </Show>
-            <p class="text-xs text-muted-foreground">
-              {count('success')} of {folder().tasks.length} files uploaded
-              <Show when={count('uploading')}> · {count('uploading')} uploading</Show>
-              <Show when={count('pending')}> · {count('pending')} queued</Show>
-              <Show when={count('error')}>
-                {' '}
-                · <span class="text-red-500">{count('error')} failed</span>
-              </Show>
-            </p>
+            <p class="text-xs text-muted-foreground">{uploadSummary(folder().tasks)}</p>
             <Show when={count('success') < folder().tasks.length}>
               <progress class="w-full" value={transferred()} max={total() || 1} />
             </Show>
@@ -819,8 +861,7 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
               .join(', ')}
           </p>
           <p class="mt-1 text-muted-foreground">
-            Choose Import and reselect the original files in their destination folder to resume.
-            Dismissing this notice does not delete them.
+            {resumeHint} Dismissing this notice does not delete them.
           </p>
         </div>
       </Show>
@@ -883,11 +924,7 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
             <Show when={getState() === 'open'}>
               <div class="px-6 py-3 border-b space-y-2">
                 <p class="text-xs text-muted-foreground" aria-live="polite">
-                  {getTasks().filter((task) => task.status === 'uploading').length} uploading ·{' '}
-                  {getTasks().filter((task) => task.status === 'pending').length} queued ·{' '}
-                  {getTasks().filter((task) => task.status === 'success').length - skippedCount()}{' '}
-                  uploaded · <Show when={skippedCount()}>{skippedCount()} already uploaded · </Show>
-                  {failedTasks().length} failed
+                  {uploadSummary(getTasks())}
                 </p>
                 <Show when={failedTasks().length}>
                   <div class="flex flex-wrap gap-2">
@@ -907,9 +944,13 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
                     </Button>
                   </div>
                 </Show>
-                <p class="text-xs text-muted-foreground">
-                  Up to 10 files upload at once. Closing hides this panel; uploads continue.
-                </p>
+                <Show when={active()}>
+                  <p class="text-xs text-muted-foreground">
+                    {screenAwake()
+                      ? 'Keeping the screen awake while this tab is visible. Leave the lid open.'
+                      : 'Keep this tab visible and your computer awake until uploads finish.'}
+                  </p>
+                </Show>
               </div>
               <div class="overflow-y-auto max-h-[min(450px,60dvh)] pb-4">
                 <Show when={visibleInterrupted()?.length}>
@@ -923,10 +964,7 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
                         )
                         .join(', ')}
                     </p>
-                    <p class="text-xs text-muted-foreground">
-                      Choose Import and reselect the original files in their destination folder to
-                      resume.
-                    </p>
+                    <p class="text-xs text-muted-foreground">{resumeHint}</p>
                   </div>
                 </Show>
                 <Index each={groupUploadTasks(getTasks(), failedOnly())}>

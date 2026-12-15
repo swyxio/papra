@@ -538,3 +538,55 @@ test('a PUT with no upload progress for the stall window is aborted and resent',
     }),
   ]);
 });
+
+test('a lone video can use four PUTs, and a busy folder shares six without Web Locks', async () => {
+  vi.stubGlobal('navigator', {});
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() });
+  api.mockImplementation(async ({ path, body }) => {
+    if (path.endsWith('/uploads'))
+      return { session: { id: body.fileName, documentId: body.fileName, partSize: 1 } };
+    if (path.endsWith('/parts'))
+      return {
+        parts: body.partNumbers.map((n: number) => ({ partNumber: n, url: path + '/' + n })),
+      };
+    if (path.endsWith('/complete')) return { document: { id: path, organizationId: 'org' } };
+    throw new Error('Unexpected request');
+  });
+  let active = 0,
+    peak = 0;
+  const sent = new Set<string>();
+  let gate = Promise.withResolvers<void>();
+  vi.stubGlobal(
+    'XMLHttpRequest',
+    class {
+      upload = {};
+      status = 200;
+      url = '';
+      onload?: () => void;
+      open(_method: string, url: string) {
+        this.url = url;
+      }
+      send() {
+        sent.add(this.url);
+        peak = Math.max(++active, peak);
+        void gate.promise.then(() => {
+          active--;
+          this.onload?.();
+        });
+      }
+    },
+  );
+  const send = async (n: number) => multipartUpload(new File(['12345678'], n + '.mov'), 'org');
+  const video = send(0);
+  await vi.waitFor(() => expect(active).toBe(4));
+  gate.resolve();
+  await video;
+  expect(peak).toBe(4);
+  gate = Promise.withResolvers<void>();
+  const folder = Promise.all([1, 2, 3, 4].map(send));
+  await vi.waitFor(() => expect(active).toBe(6));
+  gate.resolve();
+  await folder;
+  expect(peak).toBe(6);
+  expect(sent.size).toBe(40);
+});

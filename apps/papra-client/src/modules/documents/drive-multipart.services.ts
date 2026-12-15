@@ -1,5 +1,6 @@
 import {
   limitUploadTransfer,
+  limitUploadPart,
   PARTS_PER_UPLOAD,
   UPLOAD_STALL_MS,
   withUploadSlot,
@@ -414,34 +415,39 @@ async function transfer(
     localStorage.removeItem(key);
     return { document: coerceDates(document) };
   }
+  const uploadPart = async (n: number) => {
+    if (stopped) return;
+    const blob = slicePart(n);
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    state.hashes[String(n)] = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+    if (stopped) return;
+    if (verifyStorage) partDigests.set(n, md5(bytes));
+    localStorage.setItem(key, JSON.stringify(state));
+    let success = false;
+    for (let attempt = 0; attempt < 4 && !stopped; attempt++) {
+      try {
+        await send(await partUrl(n, attempt > 0), blob, n);
+        success = true;
+        break;
+      } catch (error) {
+        logPutFailure(error, n, attempt);
+        active.delete(n);
+        report();
+        if (attempt === 3) throw error;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(8000, 500 * 2 ** attempt)));
+      }
+    }
+    if (!success) return;
+    active.delete(n);
+    finished += blob.size;
+    report();
+  };
   const worker = async () => {
     while (!stopped) {
       const n = next++;
       if (n > count) return;
       if (completed.has(n)) continue;
-      const blob = slicePart(n);
-      const bytes = new Uint8Array(await blob.arrayBuffer());
-      state.hashes[String(n)] = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
-      if (verifyStorage) partDigests.set(n, md5(bytes));
-      localStorage.setItem(key, JSON.stringify(state));
-      let success = false;
-      for (let attempt = 0; attempt < 4 && !stopped; attempt++) {
-        try {
-          await send(await partUrl(n, attempt > 0), blob, n);
-          success = true;
-          break;
-        } catch (error) {
-          logPutFailure(error, n, attempt);
-          active.delete(n);
-          report();
-          if (attempt === 3) throw error;
-          await new Promise((resolve) => setTimeout(resolve, Math.min(8000, 500 * 2 ** attempt)));
-        }
-      }
-      if (!success) return;
-      active.delete(n);
-      finished += blob.size;
-      report();
+      await limitUploadPart(uploadPart, n);
     }
   };
   try {
