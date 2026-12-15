@@ -1,13 +1,14 @@
 import pLimit from 'p-limit';
 
 export const MAX_SIMULTANEOUS_UPLOADS = 10;
-// Two parts per file lets a lone large upload use parallel transfers. The shared
-// request budget prevents ten large files from creating twenty simultaneous PUTs.
-export const PARTS_PER_UPLOAD = 2;
-export const limitUploadTransfer = pLimit(MAX_SIMULTANEOUS_UPLOADS);
+// Let a lone video use spare bandwidth without multiplying the number of buffered
+// parts across a folder. Two extra slots prepare checksums while PUTs are running.
+export const PARTS_PER_UPLOAD = 4;
 // R2's S3 endpoint only speaks HTTP/1.1, and browsers cap HTTP/1.1 at six connections per host
 // shared by every tab. Without a cross-tab budget, one tab's queued PUTs sit at 0 B/s behind another's.
 export const SHARED_UPLOAD_SLOTS = 6;
+export const limitUploadTransfer = pLimit(SHARED_UPLOAD_SLOTS);
+export const limitUploadPart = pLimit(SHARED_UPLOAD_SLOTS + 2);
 export const UPLOAD_STALL_MS = 60_000;
 export async function withUploadSlot<T>(
   run: () => Promise<T>,

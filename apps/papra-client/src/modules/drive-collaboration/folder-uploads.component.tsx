@@ -118,6 +118,16 @@ export function FolderUploads(props: { organizationId: string; folderId: string 
             {data()?.hasMore ? '+' : ''})
           </Show>
         </h2>
+        <Show
+          when={data()?.uploads.some(
+            (upload) => upload.interrupted || state(upload).includes('stalled'),
+          )}
+        >
+          <p class="text-xs text-muted-foreground">
+            The uploader can drop the same folder in its original location. Drive skips completed
+            files and resumes unfinished ones.
+          </p>
+        </Show>
         <Show when={uploads.isError}>
           <p class="text-xs text-muted-foreground">
             Could not refresh upload status.{' '}
