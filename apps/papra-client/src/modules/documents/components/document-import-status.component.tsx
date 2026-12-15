@@ -95,6 +95,7 @@ type TaskSuccess = {
   file: File;
   status: 'success';
   document: Document;
+  alreadyUploaded?: boolean;
 };
 
 type TaskError = {
@@ -157,10 +158,7 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
     }
   })();
   const updateTaskStatus = (
-    args:
-      | { file: File; status: 'success'; document: Document }
-      | { file: File; status: 'error'; error: Error }
-      | { file: File; status: 'pending' | 'uploading' },
+    args: TaskSuccess | TaskError | { file: File; status: 'pending' | 'uploading' },
   ) => {
     setTasks((tasks) =>
       tasks.map((task) =>
@@ -438,6 +436,8 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
               organizationId,
               activity,
               completeUpload,
+              resumeExisting:
+                !!folderImport || !!getTasks().find((task) => task.file === file)?.group,
               folderId: folderImport
                 ? folders.get(file.webkitRelativePath.split('/').slice(0, -1).join('/'))
                 : getTasks().find((task) => task.file === file)?.folderId,
@@ -479,10 +479,9 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
           if (error) {
             updateTaskStatus({ file, status: 'error', error });
           } else {
-            const { document } = result!;
-
-            updateTaskStatus({ file, status: 'success', document });
-            if (!getTasks().find((task) => task.file === file)?.shareUrl)
+            const { document, alreadyUploaded } = result!;
+            updateTaskStatus({ file, status: 'success', document, alreadyUploaded });
+            if (!alreadyUploaded && !getTasks().find((task) => task.file === file)?.shareUrl)
               void createUploadShare(file, document);
           }
 
@@ -529,6 +528,8 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
     },
   }));
 
+  const skippedCount = () =>
+    getTasks().filter((task) => task.status === 'success' && task.alreadyUploaded).length;
   const getTitle = () => {
     if (getTasks().length === 0) {
       return visibleInterrupted()?.length ? 'Upload recovery' : t('import-documents.title.none');
@@ -543,6 +544,8 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
     }
 
     if (successCount === totalCount) {
+      const skipped = skippedCount();
+      if (skipped) return `${successCount - skipped} uploaded · ${skipped} already uploaded`;
       return t('import-documents.title.success', { count: successCount });
     }
 
@@ -600,12 +603,14 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
               {task().fileName || task().file.name} ↗
             </A>
             <div class="text-xs text-muted-foreground whitespace-normal">
-              {task().processing
-                ? processingLabel(task().processing!)
-                : task().processingError ||
-                  (processingQuery.isError
-                    ? 'Uploaded · processing status unavailable'
-                    : 'Uploaded · backup and search processing continue')}
+              {(task() as TaskSuccess).alreadyUploaded
+                ? 'Already uploaded'
+                : task().processing
+                  ? processingLabel(task().processing!)
+                  : task().processingError ||
+                    (processingQuery.isError
+                      ? 'Uploaded · processing status unavailable'
+                      : 'Uploaded · backup and search processing continue')}
             </div>
             <Show when={task().processing?.transcription}>
               {(state) => <TranscriptionProgress state={state()} />}
@@ -880,7 +885,8 @@ export const DocumentUploadProvider: ParentComponent<{ organizationId: string }>
                 <p class="text-xs text-muted-foreground" aria-live="polite">
                   {getTasks().filter((task) => task.status === 'uploading').length} uploading ·{' '}
                   {getTasks().filter((task) => task.status === 'pending').length} queued ·{' '}
-                  {getTasks().filter((task) => task.status === 'success').length} uploaded ·{' '}
+                  {getTasks().filter((task) => task.status === 'success').length - skippedCount()}{' '}
+                  uploaded · <Show when={skippedCount()}>{skippedCount()} already uploaded · </Show>
                   {failedTasks().length} failed
                 </p>
                 <Show when={failedTasks().length}>

@@ -1,5 +1,6 @@
 import { afterEach, expect, test, vi } from 'vitest';
 import { multipartUpload } from './drive-multipart.services';
+import { createHash } from 'node:crypto';
 
 const api = vi.hoisted(() => vi.fn());
 vi.mock('../shared/http/api-client', () => ({ apiClient: api }));
@@ -8,6 +9,70 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
   api.mockReset();
+});
+test('a folder re-drop resumes from R2 without local state and skips the completed file next time', async () => {
+  const store = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => store.set(key, value),
+    removeItem: (key: string) => store.delete(key),
+  });
+  const md5 = (text: string) => createHash('md5').update(text).digest();
+  const expectedEtag = `${createHash('md5').update(md5('abc')).update(md5('def')).digest('hex')}-2`;
+  const session = { id: 'existing', documentId: 'doc', mode: 'multipart', partSize: 3 };
+  const document = { id: 'doc', organizationId: 'org', createdAt: 0, updatedAt: 0 };
+  let completed = false;
+  let partEtag = md5('abc').toString('hex');
+  api.mockImplementation(async ({ path, body }) => {
+    if (path.endsWith('/uploads')) {
+      expect(body.resumeExisting).toBe(true);
+      expect(body.folderId).toBe('destination');
+      return {
+        session: { ...session, status: completed ? 'complete' : 'uploading' },
+        parts: completed ? [] : [{ partNumber: 1, etag: `"${partEtag}"`, size: 3 }],
+      };
+    }
+    if (path.endsWith('/parts')) {
+      expect(body.partNumbers).toEqual([2]);
+      return { parts: [{ partNumber: 2, url: 'https://r2.invalid/2' }] };
+    }
+    if (path.endsWith('/existing/complete')) {
+      expect(body).toEqual({ expectedEtag });
+      completed = true;
+      return { document };
+    }
+    throw new Error('Unexpected request');
+  });
+  const sent: string[] = [];
+  vi.stubGlobal(
+    'XMLHttpRequest',
+    class {
+      upload = {};
+      status = 200;
+      onload?: () => void;
+      open() {}
+      send(blob: Blob) {
+        void blob.text().then((body) => {
+          sent.push(body);
+          this.onload?.();
+        });
+      }
+    },
+  );
+  const file = new File(['abcdef'], 'media.wav', { lastModified: 100 });
+  const options = { resumeExisting: true, folderId: 'destination' };
+  partEtag = md5('bad').toString('hex');
+  await expect(multipartUpload(file, 'org', undefined, options)).rejects.toThrow(
+    'Reselected file does not match',
+  );
+  expect(sent).toEqual([]);
+  store.clear();
+  partEtag = md5('abc').toString('hex');
+  expect((await multipartUpload(file, 'org', undefined, options)).document.id).toBe('doc');
+  expect(sent).toEqual(['def']);
+  const skipped = await multipartUpload(file, 'org', undefined, options);
+  expect(skipped).toMatchObject({ alreadyUploaded: true, document: { id: 'doc' } });
+  expect(sent).toEqual(['def']);
 });
 test('reload/reselection resumes authoritative completed parts without resending them', async () => {
   const store = new Map<string, string>();
@@ -25,6 +90,7 @@ test('reload/reselection resumes authoritative completed parts without resending
   const sent: number[] = [];
   let interrupted = true;
   api.mockImplementation(async ({ method, path, body }) => {
+    if (path.endsWith('/transfer-events')) return;
     if (method === 'POST' && path.endsWith('/uploads'))
       return { session: { id: '1', partSize, documentId: 'doc' } };
     if (method === 'GET')
@@ -80,6 +146,21 @@ test('reload/reselection resumes authoritative completed parts without resending
   expect(error).toBeInstanceOf(Error);
   expect(completed.has(1)).toBe(true);
   expect(completed.has(3)).toBe(true);
+  expect(
+    api.mock.calls
+      .filter(([request]) => request.path.endsWith('/transfer-events'))
+      .map(([request]) => request.body),
+  ).toEqual(
+    ['retry', 'retry', 'retry', 'failed'].map((outcome, index) =>
+      expect.objectContaining({
+        attempt: index + 1,
+        outcome,
+        reason: 'network',
+        partNumber: 2,
+        partBytesUploaded: 0,
+      }),
+    ),
+  );
   interrupted = false;
   sent.length = 0;
   vi.useRealTimers();
@@ -394,6 +475,7 @@ test('a PUT with no upload progress for the stall window is aborted and resent',
   api.mockImplementation(async ({ method, path }) => {
     if (method === 'POST' && path.endsWith('/uploads')) return { session };
     if (method === 'GET') return { session, parts: [] };
+    if (path.endsWith('/transfer-events')) throw new Error('Diagnostics unavailable');
     if (path.endsWith('/complete'))
       return { document: { id: 'doc', organizationId: 'org', createdAt: 0, updatedAt: 0 } };
     throw new Error('Unexpected request');
@@ -412,8 +494,10 @@ test('a PUT with no upload progress for the stall window is aborted and resent',
       this.onabort?.();
     }
     send(blob: Blob) {
-      // The first connection is dead: it never reports progress or completes.
-      if (++sends === 1) return;
+      if (++sends === 1) {
+        this.upload.onprogress?.({ loaded: 2 });
+        return;
+      }
       queueMicrotask(() => {
         this.upload.onprogress?.({ loaded: blob.size });
         this.onload?.();
@@ -430,4 +514,27 @@ test('a PUT with no upload progress for the stall window is aborted and resent',
   const { document } = await upload;
   expect(document.id).toBe('doc');
   expect(sends).toBe(2);
+  const events = api.mock.calls
+    .map(([request]) => request)
+    .filter((request) => request.path.endsWith('/transfer-events'));
+  expect(events).toEqual([
+    expect.objectContaining({
+      method: 'POST',
+      path: '/api/organizations/org/uploads/stall/transfer-events',
+      redirectOnUnauthorized: false,
+      keepalive: true,
+      retry: 0,
+      body: {
+        outcome: 'retry',
+        reason: 'stall',
+        partNumber: 1,
+        attempt: 1,
+        bytesUploaded: 2,
+        bytesConfirmed: 0,
+        partBytesUploaded: 2,
+        msSinceLastProgress: 65_000,
+        httpStatus: undefined,
+      },
+    }),
+  ]);
 });

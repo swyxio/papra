@@ -142,6 +142,13 @@ test('raw HTML retains sandboxed download bytes and reports preview and integrit
     expect(part.headers.get('ETag')).toBe(etag);
     expect(await part.text()).toBe(body.slice(start, end + 1));
   }
+  const headSpy = vi.spyOn(FILES, 'head');
+  const directChunk = await ranged('bytes=0-4');
+  expect(directChunk.status).toBe(206);
+  expect(directChunk.headers.get('Content-Range')).toBe(`bytes 0-4/${body.length}`);
+  expect(await directChunk.text()).toBe(body.slice(0, 5));
+  expect(headSpy).not.toHaveBeenCalled();
+  headSpy.mockRestore();
   const pastEnd = await ranged(`bytes=${body.length}-`);
   expect(pastEnd.status).toBe(416);
   expect(pastEnd.headers.get('Content-Range')).toBe(`bytes */${body.length}`);

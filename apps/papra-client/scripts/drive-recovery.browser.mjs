@@ -1,5 +1,6 @@
 // Run after building @papra/app-client. All requests go to synthetic fixtures.
 import { strict as assert } from 'node:assert';
+import { createHash } from 'node:crypto';
 import { extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, expect } from '@playwright/test';
@@ -77,6 +78,13 @@ try {
   let uploadsListed = 0;
   const completionStatuses = [];
   const statusResponses = [];
+  const transferEvents = [];
+  const folderPuts = [];
+  const folderStarts = [];
+  let folderPartCompleted = false;
+  const digest = (text) => createHash('md5').update(text).digest();
+  const folderPartEtag = digest('abc').toString('hex');
+  const folderFileEtag = `${createHash('md5').update(digest('abc')).update(digest('def')).digest('hex')}-2`;
   uploader.on('requestfailed', (request) => {
     if (new URL(request.url()).pathname === '/test-storage/stalled') {
       firstPutAborted = true;
@@ -100,6 +108,29 @@ try {
     const path = url.pathname;
     const method = request.method();
     if (url.origin !== origin) return route.abort();
+    if (path === '/test-storage/redrop/2') {
+      folderPuts.push(request.postData());
+      return route.fulfill({ body: '' });
+    }
+    if (path.includes('/uploads/upload_redrop_')) {
+      if (path.endsWith('/progress')) return route.fulfill({ status: 204 });
+      if (path.endsWith('/parts')) {
+        assert.deepEqual(request.postDataJSON().partNumbers, [2]);
+        return route.fulfill({
+          json: { parts: [{ partNumber: 2, url: origin + '/test-storage/redrop/2' }] },
+        });
+      }
+      if (path.endsWith('/complete')) {
+        const partial = path.includes('upload_redrop_partial');
+        assert.equal(
+          request.postDataJSON().expectedEtag,
+          partial ? folderFileEtag : digest('done').toString('hex'),
+        );
+        if (partial) folderPartCompleted = true;
+        const name = partial ? 'partial.txt' : 'complete.txt';
+        return route.fulfill({ json: { document: makeDocument(name, name, partial ? 6 : 4) } });
+      }
+    }
     if (guest && request.frame().page() === guest) {
       if (path === '/api/organizations/org_test')
         return route.fulfill({ status: guestStatus, json: {} });
@@ -206,8 +237,30 @@ try {
     }
     if (path.endsWith('/uploads')) {
       if (method === 'POST') {
+        const input = request.postDataJSON();
+        if (input.folderId === 'fld_redrop') {
+          folderStarts.push(input);
+          assert.equal(input.resumeExisting, true);
+          const partial = input.fileName === 'partial.txt';
+          const id = partial ? 'partial' : 'complete';
+          const finished = !partial || folderPartCompleted;
+          return route.fulfill({
+            json: {
+              session: {
+                id: `upload_redrop_${id}`,
+                documentId: `doc_redrop_${id}`,
+                fileName: input.fileName,
+                mode: partial ? 'multipart' : 'single',
+                partSize: partial ? 3 : 32,
+                status: finished ? 'complete' : 'uploading',
+                shareUrl: origin + '/fixture-link',
+              },
+              parts: finished ? [] : [{ partNumber: 1, etag: folderPartEtag, size: 3 }],
+            },
+          });
+        }
         uploadStarted = true;
-        fileName = request.postDataJSON().fileName;
+        fileName = input.fileName;
         return route.fulfill({ json: { session: session() } });
       }
       uploadsListed++;
@@ -226,6 +279,11 @@ try {
               : [],
         },
       });
+    }
+    if (path === '/api/organizations/org_test/uploads/upload_fixture/transfer-events') {
+      assert.equal(method, 'POST');
+      transferEvents.push(request.postDataJSON());
+      return route.fulfill({ status: 204 });
     }
     if (path.endsWith('/uploads/upload_fixture')) {
       const status =
@@ -370,6 +428,18 @@ try {
   await uploader.clock.fastForward(10_000);
   await expect.poll(() => firstPutAborted).toBe(true);
   await expect.poll(() => putCalls).toBe(2);
+  await expect.poll(() => transferEvents.length).toBe(1);
+  expect(transferEvents[0]).toEqual({
+    outcome: 'retry',
+    reason: 'stall',
+    partNumber: 1,
+    attempt: 1,
+    bytesUploaded: 0,
+    bytesConfirmed: 0,
+    partBytesUploaded: 0,
+    msSinceLastProgress: expect.any(Number),
+  });
+  assert.ok(transferEvents[0].msSinceLastProgress > 60_000);
   process.stdout.write(
     'Chrome aborted a stalled PUT after the 60-second threshold and resent the original bytes.\n',
   );
@@ -737,6 +807,67 @@ try {
   }
   process.stdout.write(
     'Chrome verified authenticated video switching and the stacked phone layout.\n',
+  );
+
+  folders = [...folders, makeFolder('fld_redrop', 'fld_parent', 'Folder retry fixture')];
+  const redrop = await context.newPage();
+  await redrop.goto(origin + documentsPath);
+  await expect(redrop.getByRole('button', { name: 'New / Import' })).toBeVisible();
+  const dropFolder = async () =>
+    redrop.evaluate(() => {
+      const entries = [
+        ['partial.txt', 'abcdef'],
+        ['complete.txt', 'done'],
+      ].map(([name, contents]) => ({
+        name,
+        isFile: true,
+        file: (receive) => receive(new File([contents], name, { lastModified: 42 })),
+      }));
+      const event = new DragEvent('drop', { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'dataTransfer', {
+        value: {
+          types: ['Files'],
+          items: [
+            {
+              kind: 'file',
+              getAsFile: () => null,
+              webkitGetAsEntry: () => ({
+                name: 'Folder retry fixture',
+                isDirectory: true,
+                createReader: () => {
+                  let done = false;
+                  return {
+                    readEntries: (receive) => {
+                      receive(done ? [] : entries);
+                      done = true;
+                    },
+                  };
+                },
+              }),
+            },
+          ],
+        },
+      });
+      document.dispatchEvent(event);
+    });
+  await dropFolder();
+  await expect(
+    redrop.getByRole('heading', { name: '1 uploaded · 1 already uploaded' }),
+  ).toBeVisible();
+  await dropFolder();
+  await expect(
+    redrop.getByRole('heading', { name: '1 uploaded · 3 already uploaded' }),
+  ).toBeVisible();
+  assert.deepEqual(folderPuts, ['def']);
+  assert.deepEqual(folderStarts.map((entry) => entry.fileName).sort(), [
+    'complete.txt',
+    'complete.txt',
+    'partial.txt',
+    'partial.txt',
+  ]);
+  await redrop.close();
+  process.stdout.write(
+    'Chrome re-dropped a folder twice, sent only its missing part and skipped completed files.\n',
   );
 } catch (error) {
   for (const page of [uploader, observer]) {

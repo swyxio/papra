@@ -1,6 +1,7 @@
 import { S3mini } from 's3mini';
 import { AwsClient } from 'aws4fetch';
 import type { Env } from './types';
+import { HTTPException } from 'hono/http-exception';
 
 export const s3 = (env: Env) =>
   new S3mini({
@@ -50,7 +51,10 @@ export async function parts(env: Env, key: string, uploadId: string) {
     const response = await fetch(
       await s3(env).getPresignedUrl('GET', key, 300, { uploadId, 'part-number-marker': marker }),
     );
-    if (!response.ok) throw new Error('Upload expired');
+    if (!response.ok)
+      throw new HTTPException(response.status === 404 ? 410 : 502, {
+        message: response.status === 404 ? 'Upload expired' : 'Could not read stored upload parts',
+      });
     const xml = await response.text();
     for (const block of xml.matchAll(/<Part>([\s\S]*?)<\/Part>/g)) {
       const value = (tag: string) =>

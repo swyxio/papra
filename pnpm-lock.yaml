@@ -323,6 +323,9 @@ importers:
       '@modular-forms/solid':
         specifier: ^0.25.1
         version: 0.25.1(solid-js@1.9.13)(typescript@6.0.3)
+      '@noble/hashes':
+        specifier: 2.0.1
+        version: 2.0.1
       '@papra/search-parser':
         specifier: workspace:*
         version: link:../../packages/search-parser
