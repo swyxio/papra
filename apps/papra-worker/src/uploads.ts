@@ -14,6 +14,7 @@ import { s3, parts } from './storage';
 import { initialVersionJobs, dispatchVersionJobs } from './jobs';
 import { HTTPException } from 'hono/http-exception';
 import { bodyLimit } from 'hono/body-limit';
+import { createHash } from 'node:crypto';
 
 const base = '/api/organizations/:org/uploads';
 const SINGLE_UPLOAD_BYTES = 32 * 1024 ** 2;
@@ -71,9 +72,46 @@ function uploadFolderPaths(env: Env, identity: Identity) {
     return paths.get(folderId)!;
   };
 }
-async function prepareCompletion(env: Env, user: Identity, u: Record<string, any>) {
-  if (u.status === 'complete') return [];
+const matchingFolderUpload = `
+  SELECT u.* FROM uploads u
+  WHERE u.organization_id=? AND u.user_id=? AND u.folder_id=? AND u.fingerprint=? AND u.size=?
+    AND u.replacement=0 AND (u.status='uploading' OR (u.status='complete' AND EXISTS (
+      SELECT 1 FROM documents d WHERE d.id=u.document_id AND d.home_folder_id=u.folder_id
+        AND d.current_version_id=u.version_id AND d.is_deleted=0
+    )))
+  ORDER BY u.status='complete' DESC, u.created_at, u.id LIMIT 1`;
+
+async function uploadStatus(env: Env, u: Record<string, any>) {
+  let list: Awaited<ReturnType<typeof parts>> = [];
+  if (u.status !== 'complete') {
+    let object: R2Object | null = null;
+    if (single(u)) {
+      object = await env.FILES.head(u.storage_key);
+    } else {
+      try {
+        list = await parts(env, u.storage_key, u.upload_id);
+      } catch (e) {
+        object = await env.FILES.head(u.storage_key);
+        if (!object) throw e;
+      }
+    }
+    if (object) {
+      if (object.size !== u.size) throw error(409, 'Stored object size does not match');
+      u.status = 'stored';
+    }
+  }
+  return { session: await uploadDto(env, u), parts: list };
+}
+
+async function prepareCompletion(
+  env: Env,
+  user: Identity,
+  u: Record<string, any>,
+  expectedEtag?: string,
+) {
+  if (u.status === 'complete' && !expectedEtag) return [];
   let object = await env.FILES.head(u.storage_key);
+  if (u.status === 'complete' && !object) throw error(409, 'Stored upload is missing');
   if (!object && single(u)) throw error(409, 'Upload bytes have not arrived');
   if (!object) {
     const list = await parts(env, u.storage_key, u.upload_id),
@@ -86,6 +124,15 @@ async function prepareCompletion(env: Env, user: Identity, u: Record<string, any
       )
     )
       throw error(409, 'Upload parts are incomplete');
+    if (expectedEtag) {
+      const etags = list.map((part) => part.etag.replaceAll('"', ''));
+      if (etags.some((etag) => !/^[a-f0-9]{32}$/.test(etag)))
+        throw error(409, 'Stored upload parts could not be verified');
+      const digest = createHash('md5');
+      for (const etag of etags) digest.update(Buffer.from(etag, 'hex'));
+      if (`${digest.digest('hex')}-${list.length}` !== expectedEtag)
+        throw error(409, 'Reselected file does not match the stored upload');
+    }
     try {
       await s3(env).completeMultipartUpload(
         u.storage_key,
@@ -98,6 +145,9 @@ async function prepareCompletion(env: Env, user: Identity, u: Record<string, any
     object = await env.FILES.head(u.storage_key);
   }
   if (!object || object.size !== u.size) throw error(409, 'Stored object size does not match');
+  if (expectedEtag && object.etag !== expectedEtag)
+    throw error(409, 'Reselected file does not match the stored upload');
+  if (u.status === 'complete') return [];
   const mimeType = await storedFileMime(env.FILES, u.storage_key, u.file_name, u.size, u.mime_type);
   const now = Date.now(),
     stmts = [];
@@ -310,6 +360,28 @@ export function registerUploadRoutes(app: App) {
     }
     const folder = await canWriteFolder(c.env, user, folderId);
     if (folder.organization_id !== org) throw error(403, 'Folder access denied');
+    const resume = b.resumeExisting === true && !replacement;
+    const match = [org, user.userId, folderId, b.fingerprint, b.size];
+    const findPrevious = async () => {
+      while (true) {
+        const previous = await first(c.env, matchingFolderUpload, ...match);
+        if (!previous) return;
+        try {
+          return await uploadStatus(c.env, previous);
+        } catch (e) {
+          if (!(e instanceof HTTPException) || e.status !== 410) throw e;
+          await c.env.DB.prepare(
+            "UPDATE uploads SET status='aborted' WHERE id=? AND status='uploading'",
+          )
+            .bind(previous.id)
+            .run();
+        }
+      }
+    };
+    if (resume) {
+      const previous = await findPrevious();
+      if (previous) return c.json(previous);
+    }
     const documentId = b.documentId || id('doc'),
       versionId = id('ver'),
       uploadId = id('upl'),
@@ -328,6 +400,12 @@ export function registerUploadRoutes(app: App) {
           : await s3(c.env).getMultipartUploadId(key, mimeType);
     if (b.size === 0)
       await c.env.FILES.put(key, new Uint8Array(), { httpMetadata: { contentType: mimeType } });
+    const releaseUnused = async () => {
+      if (!['empty', 'single'].includes(providerId))
+        await s3(c.env).abortMultipartUpload(key, providerId);
+      else if (providerId === 'empty') await c.env.FILES.delete(key);
+    };
+    let inserted: number;
     try {
       const fileName = b.fileName.trim();
       const dot = fileName.lastIndexOf('.');
@@ -348,7 +426,9 @@ export function registerUploadRoutes(app: App) {
         )
         INSERT INTO uploads(id,user_id,organization_id,document_id,version_id,storage_key,upload_id,file_name,mime_type,size,fingerprint,part_size,status,folder_id,replacement,created_at)
         SELECT ?,?,?,?,?,?,?,file_name,?,?,?,?,?,?,?,? FROM candidates
-        WHERE lower(file_name) NOT IN (SELECT name FROM occupied) ORDER BY n LIMIT 1`,
+        WHERE lower(file_name) NOT IN (SELECT name FROM occupied)
+          ${resume ? `AND NOT EXISTS (${matchingFolderUpload})` : ''}
+        ORDER BY n LIMIT 1`,
       ).bind(
         org,
         folderId,
@@ -374,13 +454,18 @@ export function registerUploadRoutes(app: App) {
         folderId,
         replacement ? 1 : 0,
         Date.now(),
+        ...(resume ? match : []),
       );
-      await reservation.run();
+      inserted = (await reservation.run()).meta.changes;
     } catch (e) {
-      if (!['empty', 'single'].includes(providerId))
-        await s3(c.env).abortMultipartUpload(key, providerId);
-      else await c.env.FILES.delete(key);
+      await releaseUnused();
       throw e;
+    }
+    if (resume && inserted === 0) {
+      await releaseUnused();
+      const previous = await findPrevious();
+      if (previous) return c.json(previous);
+      throw error(503, 'Upload session changed. Please retry.');
     }
     if (
       b.share === true &&
@@ -401,24 +486,7 @@ export function registerUploadRoutes(app: App) {
   });
   app.get(`${base}/:upload`, async (c) => {
     const u = await owned(c.env, c.get('identity'), c.req.param('org'), c.req.param('upload'));
-    let list: { partNumber: number; etag: string; size: number }[] = [];
-    if (u.status !== 'complete' && single(u)) {
-      const object = await c.env.FILES.head(u.storage_key);
-      if (object) {
-        if (object.size !== u.size) throw error(409, 'Stored object size does not match');
-        u.status = 'stored';
-      }
-    } else if (u.status !== 'complete') {
-      try {
-        list = await parts(c.env, u.storage_key, u.upload_id);
-      } catch {
-        const object = await c.env.FILES.head(u.storage_key);
-        if (!object) throw error(410, 'Upload expired');
-        if (object.size !== u.size) throw error(409, 'Stored object size does not match');
-        u.status = 'stored';
-      }
-    }
-    return c.json({ session: await uploadDto(c.env, u), parts: list });
+    return c.json(await uploadStatus(c.env, u));
   });
   app.put(`${base}/:upload/progress`, async (c) => {
     const u = await owned(c.env, c.get('identity'), c.req.param('org'), c.req.param('upload'));
@@ -572,9 +640,15 @@ export function registerUploadRoutes(app: App) {
   app.post(`${base}/:upload/complete`, async (c) => {
     const user = c.get('identity'),
       u = await owned(c.env, user, c.req.param('org'), c.req.param('upload'));
-    const statements = await prepareCompletion(c.env, user, u);
+    const { expectedEtag } = (await c.req.json().catch(() => null)) ?? {};
+    if (
+      expectedEtag !== undefined &&
+      (typeof expectedEtag !== 'string' || !/^[a-f0-9]{32}(?:-[1-9]\d{0,4})?$/.test(expectedEtag))
+    )
+      throw error(400, 'Invalid upload ETag');
+    const statements = await prepareCompletion(c.env, user, u, expectedEtag);
     if (statements.length) await c.env.DB.batch(statements);
-    await dispatchVersionJobs(c.env, [u.version_id]);
+    if (statements.length || !expectedEtag) await dispatchVersionJobs(c.env, [u.version_id]);
     return c.json({
       document: await formatDocument(c.env, (await getDocument(c.env, u.document_id))!),
     });

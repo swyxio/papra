@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { fileURLToPath, URL } from 'node:url';
 import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
@@ -66,7 +67,7 @@ async function fixture() {
   await DB.exec(
     "INSERT INTO organizations(id,name,created_at,updated_at) VALUES('org','Team',1,1); INSERT INTO organization_members VALUES('m','org','writer','member',1,1); INSERT INTO organization_members VALUES('m2','org','other','member',1,1); INSERT INTO folders VALUES('fld_home_org','org',NULL,'Home',1,0,'writer',1,1); INSERT INTO folders VALUES('private','org','fld_home_org','Private',0,1,'writer',1,1); INSERT INTO folder_acl VALUES('private','writer','writer');",
   );
-  const objects = new Map<string, { size: number }>(),
+  const objects = new Map<string, { size: number; etag?: string }>(),
     env = {
       DB,
       APP_URL: 'https://drive.example',
@@ -122,6 +123,54 @@ async function fixture() {
       app.request(`/api/share-links/${token}/document/file`, {}, env),
   };
 }
+test('folder retries share one upload, return R2 parts and retain the completed document', async () => {
+  const f = await fixture();
+  const firstPartSize = 32 * 1024 ** 2;
+  const size = firstPartSize + 4;
+  const body = { fileName: 'clip.mov', size, fingerprint: 'f'.repeat(64), resumeExisting: true };
+  const firstEtag = 'a'.repeat(32);
+  const lastEtag = 'b'.repeat(32);
+  const expectedEtag = `${createHash('md5')
+    .update(Buffer.from(firstEtag + lastEtag, 'hex'))
+    .digest('hex')}-2`;
+  mocks.parts.mockResolvedValue([{ partNumber: 1, etag: `"${firstEtag}"`, size: firstPartSize }]);
+  const starts = await Promise.all([f.call('', 'POST', body), f.call('', 'POST', body)]);
+  expect(starts.map((response) => response.status).sort()).toEqual([200, 201]);
+  const payloads = await Promise.all(
+    starts.map(async (response) => response.json<{ session: { id: string } }>()),
+  );
+  const session = payloads[0].session;
+  expect(payloads[1].session).toMatchObject({ id: session.id, fileName: 'clip.mov' });
+  const retry = await (await f.call('', 'POST', body)).json();
+  expect(retry).toMatchObject({ session: { id: session.id }, parts: await mocks.parts() });
+  mocks.parts.mockResolvedValue([
+    { partNumber: 1, etag: firstEtag, size: firstPartSize },
+    { partNumber: 2, etag: lastEtag, size: 4 },
+  ]);
+  mocks.complete.mockImplementationOnce(async (key) =>
+    f.objects.set(key, { size, etag: expectedEtag }),
+  );
+  expect(
+    (await f.call(`/${session.id}/complete`, 'POST', { expectedEtag: 'c'.repeat(32) + '-2' }))
+      .status,
+  ).toBe(409);
+  expect(mocks.complete).not.toHaveBeenCalled();
+  expect((await f.call(`/${session.id}/complete`, 'POST', { expectedEtag })).status).toBe(200);
+  const completed = await (await f.call('', 'POST', body)).json<{ session: unknown }>();
+  expect(completed.session).toMatchObject({
+    id: session.id,
+    status: 'complete',
+    fileName: 'clip.mov',
+  });
+  expect((await f.call(`/${session.id}/complete`, 'POST', { expectedEtag })).status).toBe(200);
+  expect(mocks.complete).toHaveBeenCalledTimes(1);
+  expect(await f.DB.prepare('SELECT file_name FROM uploads').all()).toMatchObject({
+    results: [{ file_name: 'clip.mov' }],
+  });
+  expect(await f.DB.prepare('SELECT name FROM documents').all()).toMatchObject({
+    results: [{ name: 'clip.mov' }],
+  });
+});
 test('upload owners can log validated browser transfer failures without logging extra payload fields', async () => {
   const f = await fixture();
   const response = await f.call('', 'POST', {

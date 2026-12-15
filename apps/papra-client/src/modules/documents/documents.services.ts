@@ -15,11 +15,13 @@ export async function uploadDocument({
   documentId,
   activity,
   completeUpload,
+  resumeExisting,
   onShareReady,
   onNameReady,
 }: {
   file: File;
   completeUpload?: CompleteUpload;
+  resumeExisting?: boolean;
   onShareReady?: (url: string) => void;
   onNameReady?: (name: string) => void;
   organizationId: string;
@@ -33,6 +35,7 @@ export async function uploadDocument({
     documentId,
     activity,
     completeUpload,
+    resumeExisting,
     onShareReady,
     onNameReady,
   });

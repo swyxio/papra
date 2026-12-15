@@ -11,6 +11,7 @@ import { isHttpErrorWithStatusCode } from '../shared/http/http-errors';
 import { coerceDates } from '../shared/http/http-client.models';
 import { createUploadActivity } from './upload-activity.services';
 import type { UploadActivity } from './upload-activity.services';
+import { md5 } from '@noble/hashes/legacy.js';
 
 export type TransferProgress = {
   bytes: number;
@@ -32,6 +33,10 @@ type Session = {
 };
 export type CompleteUpload = (uploadId: string) => Promise<{ document: AsDto<Document> }>;
 type Saved = { session: Session; hashes: Record<string, string> };
+type UploadStatus = {
+  session: Session;
+  parts: { partNumber: number; etag: string; size: number }[];
+};
 class UploadPutError extends Error {
   constructor(
     readonly reason: 'stall' | 'http' | 'network' | 'timeout' | 'aborted',
@@ -45,10 +50,17 @@ class UploadPutError extends Error {
     );
   }
 }
-const hex = (buffer: ArrayBuffer) =>
-  Array.from(new Uint8Array(buffer), (v) => v.toString(16).padStart(2, '0')).join('');
+const hex = (bytes: Uint8Array) =>
+  Array.from(bytes, (v) => v.toString(16).padStart(2, '0')).join('');
 const hash = async (blob: Blob) =>
-  hex(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
+  hex(new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())));
+async function r2Digest(blob: Blob) {
+  const digest = md5.create();
+  const reader = blob.stream().getReader();
+  for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read())
+    digest.update(chunk.value);
+  return digest.digest();
+}
 export async function fileFingerprint(file: File) {
   const sample = 1024 ** 2;
   return hash(
@@ -61,6 +73,7 @@ export async function fileFingerprint(file: File) {
   );
 }
 type MultipartOptions = {
+  resumeExisting?: boolean;
   activity?: UploadActivity;
   folderId?: string;
   documentId?: string;
@@ -77,7 +90,13 @@ export async function multipartUpload(
 ) {
   const activity = options.activity ?? createUploadActivity();
   try {
-    return await transfer(file, organizationId, onProgress, options, activity);
+    const fingerprint = await fileFingerprint(file);
+    const destination = options.documentId || options.folderId || 'home';
+    const key = `drive-upload:${organizationId}:${destination}:${options.fileName || file.name}:${fingerprint}`;
+    const run = async () =>
+      transfer(file, organizationId, fingerprint, key, onProgress, options, activity);
+    const locks = globalThis.navigator?.locks;
+    return await (options.resumeExisting && locks ? locks.request(key, run) : run());
   } finally {
     if (!options.activity) activity.stop();
   }
@@ -85,12 +104,12 @@ export async function multipartUpload(
 async function transfer(
   file: File,
   organizationId: string,
+  fingerprint: string,
+  key: string,
   onProgress: ((progress: TransferProgress) => void) | undefined,
   options: MultipartOptions,
   activity: UploadActivity,
 ) {
-  const fingerprint = await fileFingerprint(file);
-  const key = `drive-upload:${organizationId}:${options.documentId || options.folderId || 'home'}:${options.fileName || file.name}:${fingerprint}`;
   const base = `/api/organizations/${organizationId}/uploads`;
   let saved: Saved | undefined;
   try {
@@ -100,32 +119,35 @@ async function transfer(
   }
   const { completeUpload, onShareReady, onNameReady, folderId, documentId, fileName } = options;
   let created = false;
-  if (!saved) {
-    const { session } = await apiClient<{ session: Session }>({
-      method: 'POST',
-      path: base,
-      body: {
-        fileName: fileName ?? file.name,
-        mimeType: file.type || 'application/octet-stream',
-        size: file.size,
-        fingerprint,
-        share: !!onShareReady,
-        folderId,
-        documentId,
+  let initialStatus: UploadStatus | undefined;
+  if (!saved || options.resumeExisting) {
+    const { session, parts } = await apiClient<{ session: Session; parts?: UploadStatus['parts'] }>(
+      {
+        method: 'POST',
+        path: base,
+        body: {
+          fileName: fileName ?? file.name,
+          mimeType: file.type || 'application/octet-stream',
+          size: file.size,
+          fingerprint,
+          share: !!onShareReady,
+          folderId,
+          documentId,
+          ...(options.resumeExisting ? { resumeExisting: true } : {}),
+        },
       },
-    });
-    saved = { session, hashes: {} };
-    created = true;
+    );
+    saved = { session, hashes: saved?.session.id === session.id ? saved.hashes : {} };
+    created = parts === undefined;
+    initialStatus = { session, parts: parts ?? [] };
     localStorage.setItem(key, JSON.stringify(saved));
   }
   const state = saved;
   activity.track(state.session.id);
   const path = `${base}/${state.session.id}`;
-  let status: { session: Session; parts: { partNumber: number; etag: string; size: number }[] };
+  let status: UploadStatus;
   try {
-    status = created
-      ? { session: state.session, parts: [] }
-      : await apiClient({ method: 'GET', path });
+    status = initialStatus ?? (await apiClient({ method: 'GET', path }));
     state.session = status.session;
     localStorage.setItem(key, JSON.stringify(state));
   } catch (error) {
@@ -134,6 +156,13 @@ async function transfer(
   }
   if (state.session.fileName) onNameReady?.(state.session.fileName);
   if (state.session.shareUrl) onShareReady?.(state.session.shareUrl);
+  const verifyStorage = options.resumeExisting && !created;
+  const single = state.session.mode === 'single';
+  const partSize = state.session.partSize;
+  const count = Math.ceil(file.size / partSize);
+  const slicePart = (n: number) => file.slice((n - 1) * partSize, n * partSize);
+  const mismatch = () =>
+    new Error('Reselected file does not match the interrupted upload. Choose the original file.');
   let lastPublished = 0;
   let reportedBytes = 0;
   let publishing = Promise.resolve();
@@ -154,14 +183,14 @@ async function transfer(
       })
       .catch(() => {});
   };
-  const complete = async () => {
+  const complete = async (expectedEtag?: string) => {
     for (let attempt = 0; ; attempt++) {
       try {
-        if (completeUpload) return await completeUpload(state.session.id);
+        if (completeUpload && !expectedEtag) return await completeUpload(state.session.id);
         return await apiClient<{ document: AsDto<Document> }>({
           method: 'POST',
           path: `${path}/complete`,
-          body: {},
+          body: expectedEtag ? { expectedEtag } : {},
         });
       } catch (error) {
         if (
@@ -175,44 +204,51 @@ async function transfer(
       }
     }
   };
-  if (state.session.mode === 'single') {
+  if (single) {
     const checksum = await hash(file);
     const expected = state.hashes.single;
     if (
       (expected && expected !== checksum) ||
-      (!expected && file.size > 0 && ['stored', 'complete'].includes(status.session.status || ''))
+      (!verifyStorage &&
+        !expected &&
+        file.size > 0 &&
+        ['stored', 'complete'].includes(status.session.status || ''))
     ) {
-      throw new Error(
-        'Reselected file does not match the interrupted upload. Choose the original file.',
-      );
+      throw mismatch();
     }
     state.hashes.single = checksum;
     localStorage.setItem(key, JSON.stringify(state));
   }
-  if (
-    ['complete', 'stored'].includes(status.session.status || '') ||
-    (state.session.mode === 'single' && file.size === 0)
-  ) {
-    const { document } = await complete();
+  if (['complete', 'stored'].includes(status.session.status || '') || (single && file.size === 0)) {
+    let expectedEtag: string | undefined;
+    if (verifyStorage) {
+      if (single) expectedEtag = hex(await r2Digest(file));
+      else {
+        const digest = md5.create();
+        for (let n = 1; n <= count; n++) digest.update(await r2Digest(slicePart(n)));
+        expectedEtag = `${hex(digest.digest())}-${count}`;
+      }
+    }
+    const { document } = await complete(expectedEtag);
     localStorage.removeItem(key);
-    return { document: coerceDates(document) };
+    return {
+      document: coerceDates(document),
+      alreadyUploaded: status.session.status === 'complete',
+    };
   }
   const completed = new Map(status.parts.map((p) => [p.partNumber, p]));
+  const partDigests = new Map<number, Uint8Array>();
   // Reselect validates the bytes of every acknowledged part. It reads local disk, never reuploads completed parts.
   for (const part of status.parts) {
+    const blob = slicePart(part.partNumber);
     const expected = state.hashes[String(part.partNumber)];
-    if (
-      !expected ||
-      (await hash(
-        file.slice(
-          (part.partNumber - 1) * state.session.partSize,
-          part.partNumber * state.session.partSize,
-        ),
-      )) !== expected
-    )
-      throw new Error(
-        'Reselected file does not match the interrupted upload. Choose the original file.',
-      );
+    if (expected && (await hash(blob)) !== expected) throw mismatch();
+    if (verifyStorage) {
+      const digest = await r2Digest(blob);
+      if (blob.size !== part.size || hex(digest) !== part.etag.replaceAll('"', ''))
+        throw mismatch();
+      partDigests.set(part.partNumber, digest);
+    } else if (!expected) throw mismatch();
   }
   const resumedParts = completed.size;
   let finished = status.parts.reduce((n, p) => n + p.size, 0);
@@ -234,7 +270,6 @@ async function transfer(
     });
   };
   report();
-  const count = Math.ceil(file.size / state.session.partSize);
   let next = 1;
   let stopped = false;
   const controllers = new Set<XMLHttpRequest>();
@@ -350,7 +385,7 @@ async function transfer(
     if (!part) throw new Error('Missing signed upload part');
     return part.url;
   };
-  if (state.session.mode === 'single') {
+  if (single) {
     for (let attempt = 0; ; attempt++) {
       try {
         if (attempt > 0) {
@@ -375,7 +410,7 @@ async function transfer(
     active.clear();
     finished = file.size;
     report();
-    const { document } = await complete();
+    const { document } = await complete(verifyStorage ? hex(await r2Digest(file)) : undefined);
     localStorage.removeItem(key);
     return { document: coerceDates(document) };
   }
@@ -384,11 +419,10 @@ async function transfer(
       const n = next++;
       if (n > count) return;
       if (completed.has(n)) continue;
-      const blob = file.slice(
-        (n - 1) * state.session.partSize,
-        Math.min(n * state.session.partSize, file.size),
-      );
-      state.hashes[String(n)] = await hash(blob);
+      const blob = slicePart(n);
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      state.hashes[String(n)] = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+      if (verifyStorage) partDigests.set(n, md5(bytes));
       localStorage.setItem(key, JSON.stringify(state));
       let success = false;
       for (let attempt = 0; attempt < 4 && !stopped; attempt++) {
@@ -418,7 +452,13 @@ async function transfer(
     for (const xhr of controllers) xhr.abort();
     throw error;
   }
-  const { document } = await complete();
+  let expectedEtag: string | undefined;
+  if (verifyStorage) {
+    const digest = md5.create();
+    for (let n = 1; n <= count; n++) digest.update(partDigests.get(n)!);
+    expectedEtag = `${hex(digest.digest())}-${count}`;
+  }
+  const { document } = await complete(expectedEtag);
   localStorage.removeItem(key);
   return { document: coerceDates(document) };
 }
